@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Simple PDF Presentation Viewer for Linux
-A lightweight alternative to Impressive for presenting PDFs
+Simple PDF/PPTX Presentation Viewer for Linux
+A lightweight alternative to Impressive for presenting PDFs and PowerPoint files
 
-Usage: python3 pdf_presenter.py <pdf_file>
+Usage: python3 presenter.py <pdf_file_or_pptx_file>
 
 Controls:
     Right Arrow / Space / Page Down : Next slide
@@ -15,6 +15,11 @@ Controls:
     Q / Escape : Quit
     B : Black screen (blank)
     W : White screen (blank)
+
+Requirements:
+    - LibreOffice (for PPTX conversion)
+    - PyMuPDF (fitz)
+    - pygame
 """
 
 import sys
@@ -22,15 +27,181 @@ import os
 import fitz  # PyMuPDF
 import pygame
 from pygame.locals import *
+import subprocess
+import tempfile
+import shutil
 
-class PDFPresenter:
-    def __init__(self, pdf_path):
-        self.pdf_path = pdf_path
-        self.doc = fitz.open(pdf_path)
-        self.current_page = 0
+class SlideRenderer:
+    """Base class for slide rendering"""
+    def __init__(self, file_path):
+        self.file_path = file_path
+        self.total_pages = 0
+    
+    def render_slide(self, slide_num, width, height):
+        """Render a slide to a pygame surface"""
+        raise NotImplementedError
+    
+    def cleanup(self):
+        pass
+
+class PDFRenderer(SlideRenderer):
+    """Renderer for PDF files"""
+    def __init__(self, file_path):
+        super().__init__(file_path)
+        self.doc = fitz.open(file_path)
         self.total_pages = len(self.doc)
+    
+    def render_slide(self, slide_num, width, height):
+        page = self.doc[slide_num]
+        
+        # Calculate zoom to fit screen
+        page_rect = page.rect
+        page_width = page_rect.width
+        page_height = page_rect.height
+        
+        # Calculate scale to fit screen while maintaining aspect ratio
+        scale_x = width / page_width
+        scale_y = height / page_height
+        scale = min(scale_x, scale_y)
+        
+        # Render page to pixmap
+        mat = fitz.Matrix(scale, scale)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        
+        # Convert to pygame surface
+        img_data = pix.samples
+        img = pygame.image.frombuffer(img_data, (pix.width, pix.height), "RGB")
+        
+        return img
+    
+    def cleanup(self):
+        self.doc.close()
+
+class PPTXRenderer(SlideRenderer):
+    """Renderer for PPTX files - converts to PDF using LibreOffice"""
+    def __init__(self, file_path):
+        super().__init__(file_path)
+        self.file_path = file_path
+        self.temp_dir = None
+        self.pdf_path = None
+        self.pdf_doc = None
+        
+        # Convert PPTX to PDF
+        self._convert_to_pdf()
+        
+        # Open the converted PDF
+        self.pdf_doc = fitz.open(self.pdf_path)
+        self.total_pages = len(self.pdf_doc)
+    
+    def _convert_to_pdf(self):
+        """Convert PPTX to PDF using LibreOffice"""
+        # Check if LibreOffice is available
+        libreoffice_commands = ['libreoffice', 'soffice']
+        libreoffice_cmd = None
+        
+        for cmd in libreoffice_commands:
+            if shutil.which(cmd):
+                libreoffice_cmd = cmd
+                break
+        
+        if not libreoffice_cmd:
+            raise RuntimeError(
+                "LibreOffice is not installed. Please install it:\n"
+                "  Ubuntu/Debian: sudo apt-get install libreoffice\n"
+                "  Fedora: sudo dnf install libreoffice\n"
+                "  Arch: sudo pacman -S libreoffice-fresh"
+            )
+        
+        # Create temporary directory
+        self.temp_dir = tempfile.mkdtemp(prefix='pptx_presenter_')
+        
+        print(f"Converting {os.path.basename(self.file_path)} to PDF...")
+        print("This may take a moment...")
+        
+        try:
+            # Convert PPTX to PDF using LibreOffice headless mode
+            result = subprocess.run(
+                [
+                    libreoffice_cmd,
+                    '--headless',
+                    '--convert-to', 'pdf',
+                    '--outdir', self.temp_dir,
+                    self.file_path
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60
+            )
+            
+            if result.returncode != 0:
+                raise RuntimeError(f"LibreOffice conversion failed: {result.stderr}")
+            
+            # Find the converted PDF
+            base_name = os.path.splitext(os.path.basename(self.file_path))[0]
+            self.pdf_path = os.path.join(self.temp_dir, f"{base_name}.pdf")
+            
+            if not os.path.exists(self.pdf_path):
+                raise RuntimeError("Conversion failed: PDF file not created")
+            
+            print("Conversion complete!")
+            
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("LibreOffice conversion timed out")
+        except Exception as e:
+            self._cleanup_temp()
+            raise RuntimeError(f"Failed to convert PPTX to PDF: {str(e)}")
+    
+    def render_slide(self, slide_num, width, height):
+        """Render a slide using the converted PDF"""
+        page = self.pdf_doc[slide_num]
+        
+        # Calculate zoom to fit screen
+        page_rect = page.rect
+        page_width = page_rect.width
+        page_height = page_rect.height
+        
+        # Calculate scale to fit screen while maintaining aspect ratio
+        scale_x = width / page_width
+        scale_y = height / page_height
+        scale = min(scale_x, scale_y)
+        
+        # Render page to pixmap
+        mat = fitz.Matrix(scale, scale)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        
+        # Convert to pygame surface
+        img_data = pix.samples
+        img = pygame.image.frombuffer(img_data, (pix.width, pix.height), "RGB")
+        
+        return img
+    
+    def _cleanup_temp(self):
+        """Clean up temporary directory"""
+        if self.temp_dir and os.path.exists(self.temp_dir):
+            shutil.rmtree(self.temp_dir)
+    
+    def cleanup(self):
+        if self.pdf_doc:
+            self.pdf_doc.close()
+        self._cleanup_temp()
+
+class Presenter:
+    def __init__(self, file_path):
+        self.file_path = file_path
+        self.current_page = 0
         self.zoom = 1.0
         self.blank_mode = None  # None, 'black', or 'white'
+        
+        # Determine file type and create appropriate renderer
+        file_ext = os.path.splitext(file_path)[1].lower()
+        if file_ext == '.pdf':
+            self.renderer = PDFRenderer(file_path)
+        elif file_ext in ['.pptx', '.ppt']:
+            self.renderer = PPTXRenderer(file_path)
+        else:
+            raise ValueError(f"Unsupported file type: {file_ext}")
+        
+        self.total_pages = self.renderer.total_pages
         
         # Initialize Pygame
         pygame.init()
@@ -45,7 +216,7 @@ class PDFPresenter:
             (self.screen_width, self.screen_height),
             pygame.FULLSCREEN | pygame.DOUBLEBUF
         )
-        pygame.display.set_caption(f"PDF Presenter - {os.path.basename(pdf_path)}")
+        pygame.display.set_caption(f"Presenter - {os.path.basename(file_path)}")
         
         # Hide mouse cursor in fullscreen
         pygame.mouse.set_visible(False)
@@ -62,29 +233,11 @@ class PDFPresenter:
         self.goto_input = ""
         
     def render_page(self, page_num):
-        """Render a PDF page to a pygame surface"""
+        """Render a page to a pygame surface"""
         if page_num in self.page_cache:
             return self.page_cache[page_num]
         
-        page = self.doc[page_num]
-        
-        # Calculate zoom to fit screen
-        page_rect = page.rect
-        page_width = page_rect.width
-        page_height = page_rect.height
-        
-        # Calculate scale to fit screen while maintaining aspect ratio
-        scale_x = self.screen_width / page_width
-        scale_y = self.screen_height / page_height
-        scale = min(scale_x, scale_y) * self.zoom
-        
-        # Render page to pixmap
-        mat = fitz.Matrix(scale, scale)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        
-        # Convert to pygame surface
-        img_data = pix.samples
-        img = pygame.image.frombuffer(img_data, (pix.width, pix.height), "RGB")
+        img = self.renderer.render_slide(page_num, self.screen_width, self.screen_height)
         
         # Cache the rendered page
         self.page_cache[page_num] = img
@@ -230,13 +383,21 @@ class PDFPresenter:
     
     def cleanup(self):
         """Clean up resources"""
-        self.doc.close()
+        self.renderer.cleanup()
         pygame.quit()
 
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python3 pdf_presenter.py <pdf_file>")
+        print("Usage: python3 presenter.py <pdf_file_or_pptx_file>")
+        print("\nSupported formats: PDF, PPTX, PPT")
+        print("\nRequirements:")
+        print("  - PyMuPDF: pip install PyMuPDF")
+        print("  - pygame: pip install pygame")
+        print("  - LibreOffice (for PPTX support):")
+        print("      Ubuntu/Debian: sudo apt-get install libreoffice")
+        print("      Fedora: sudo dnf install libreoffice")
+        print("      Arch: sudo pacman -S libreoffice-fresh")
         print("\nControls:")
         print("  Right Arrow / Space / Page Down : Next slide")
         print("  Left Arrow / Backspace / Page Up : Previous slide")
@@ -248,17 +409,25 @@ def main():
         print("  Q / Escape : Quit")
         sys.exit(1)
     
-    pdf_path = sys.argv[1]
+    file_path = sys.argv[1]
     
-    if not os.path.exists(pdf_path):
-        print(f"Error: File not found: {pdf_path}")
+    if not os.path.exists(file_path):
+        print(f"Error: File not found: {file_path}")
+        sys.exit(1)
+    
+    file_ext = os.path.splitext(file_path)[1].lower()
+    if file_ext not in ['.pdf', '.pptx', '.ppt']:
+        print(f"Error: Unsupported file type: {file_ext}")
+        print("Supported formats: .pdf, .pptx, .ppt")
         sys.exit(1)
     
     try:
-        presenter = PDFPresenter(pdf_path)
+        presenter = Presenter(file_path)
         presenter.run()
     except Exception as e:
         print(f"Error: {e}")
+        import traceback
+        traceback.print_exc()
         sys.exit(1)
 
 
