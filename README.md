@@ -14,7 +14,7 @@ A lightweight, fullscreen presentation viewer for Linux that supports PDF and Po
 
 ```bash
 # Python packages
-pip install PyMuPDF pygame
+pip install -r requirement.txt
 
 # LibreOffice (for PPTX support)
 sudo apt-get install libreoffice      # Ubuntu/Debian
