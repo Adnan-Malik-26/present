@@ -1,0 +1,15 @@
+# PresViewer — Python dependencies
+# Install with:  pip install -r requirements.txt
+
+# GUI framework
+PyQt6>=6.4.0
+
+# PDF rendering (fast, native, no extra system deps)
+PyMuPDF>=1.23.0
+
+# PPTX reading (for metadata + fallback rendering)
+python-pptx>=0.6.21
+
+# Optional: improves PPTX fallback rendering quality
+# (only used when LibreOffice is not available)
+Pillow>=10.0.0

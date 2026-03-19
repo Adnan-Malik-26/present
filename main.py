@@ -1,434 +1,811 @@
 #!/usr/bin/env python3
 """
-Simple PDF/PPTX Presentation Viewer for Linux
-A lightweight alternative to Impressive for presenting PDFs and PowerPoint files
-
-Usage: python3 presenter.py <pdf_file_or_pptx_file>
-
-Controls:
-    Right Arrow / Space / Page Down : Next slide
-    Left Arrow / Backspace / Page Up : Previous slide
-    Home : First slide
-    End : Last slide
-    G : Go to specific slide (enter number)
-    F / F11 : Toggle fullscreen
-    Q / Escape : Quit
-    B : Black screen (blank)
-    W : White screen (blank)
-
-Requirements:
-    - LibreOffice (for PPTX conversion)
-    - PyMuPDF (fitz)
-    - pygame
+PresViewer — Fullscreen PDF & PPTX Presentation Viewer
+A minimal, distraction-free presentation tool for Linux (+ macOS/Windows).
 """
 
 import sys
 import os
-import fitz  # PyMuPDF
-import pygame
-from pygame.locals import *
-import subprocess
-import tempfile
-import shutil
+import json
+import time
+import threading
+from pathlib import Path
+from typing import Optional
 
-class SlideRenderer:
-    """Base class for slide rendering"""
-    def __init__(self, file_path):
-        self.file_path = file_path
-        self.total_pages = 0
-    
-    def render_slide(self, slide_num, width, height):
-        """Render a slide to a pygame surface"""
-        raise NotImplementedError
-    
-    def cleanup(self):
-        pass
+# ── GUI ────────────────────────────────────────────────────────────────────────
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel,
+    QVBoxLayout, QHBoxLayout, QFileDialog, QMessageBox
+)
+from PyQt6.QtGui import (
+    QPixmap, QImage, QKeyEvent, QPainter, QColor,
+    QFont, QPen, QBrush, QFontDatabase
+)
+from PyQt6.QtCore import (
+    Qt, QTimer, QThread, pyqtSignal, QSize, QRect, QPoint
+)
 
-class PDFRenderer(SlideRenderer):
-    """Renderer for PDF files"""
-    def __init__(self, file_path):
-        super().__init__(file_path)
-        self.doc = fitz.open(file_path)
-        self.total_pages = len(self.doc)
-    
-    def render_slide(self, slide_num, width, height):
-        page = self.doc[slide_num]
-        
-        # Calculate zoom to fit screen
-        page_rect = page.rect
-        page_width = page_rect.width
-        page_height = page_rect.height
-        
-        # Calculate scale to fit screen while maintaining aspect ratio
-        scale_x = width / page_width
-        scale_y = height / page_height
-        scale = min(scale_x, scale_y)
-        
-        # Render page to pixmap
-        mat = fitz.Matrix(scale, scale)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        
-        # Convert to pygame surface
-        img_data = pix.samples
-        img = pygame.image.frombuffer(img_data, (pix.width, pix.height), "RGB")
-        
-        return img
-    
-    def cleanup(self):
-        self.doc.close()
+# ── Renderers ──────────────────────────────────────────────────────────────────
+try:
+    import fitz  # PyMuPDF
+    HAS_PYMUPDF = True
+except ImportError:
+    HAS_PYMUPDF = False
 
-class PPTXRenderer(SlideRenderer):
-    """Renderer for PPTX files - converts to PDF using LibreOffice"""
-    def __init__(self, file_path):
-        super().__init__(file_path)
-        self.file_path = file_path
-        self.temp_dir = None
-        self.pdf_path = None
-        self.pdf_doc = None
-        
-        # Convert PPTX to PDF
-        self._convert_to_pdf()
-        
-        # Open the converted PDF
-        self.pdf_doc = fitz.open(self.pdf_path)
-        self.total_pages = len(self.pdf_doc)
-    
-    def _convert_to_pdf(self):
-        """Convert PPTX to PDF using LibreOffice"""
-        # Check if LibreOffice is available
-        libreoffice_commands = ['libreoffice', 'soffice']
-        libreoffice_cmd = None
-        
-        for cmd in libreoffice_commands:
-            if shutil.which(cmd):
-                libreoffice_cmd = cmd
-                break
-        
-        if not libreoffice_cmd:
-            raise RuntimeError(
-                "LibreOffice is not installed. Please install it:\n"
-                "  Ubuntu/Debian: sudo apt-get install libreoffice\n"
-                "  Fedora: sudo dnf install libreoffice\n"
-                "  Arch: sudo pacman -S libreoffice-fresh"
-            )
-        
-        # Create temporary directory
-        self.temp_dir = tempfile.mkdtemp(prefix='pptx_presenter_')
-        
-        print(f"Converting {os.path.basename(self.file_path)} to PDF...")
-        print("This may take a moment...")
-        
-        try:
-            # Convert PPTX to PDF using LibreOffice headless mode
-            result = subprocess.run(
-                [
-                    libreoffice_cmd,
-                    '--headless',
-                    '--convert-to', 'pdf',
-                    '--outdir', self.temp_dir,
-                    self.file_path
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60
-            )
-            
-            if result.returncode != 0:
-                raise RuntimeError(f"LibreOffice conversion failed: {result.stderr}")
-            
-            # Find the converted PDF
-            base_name = os.path.splitext(os.path.basename(self.file_path))[0]
-            self.pdf_path = os.path.join(self.temp_dir, f"{base_name}.pdf")
-            
-            if not os.path.exists(self.pdf_path):
-                raise RuntimeError("Conversion failed: PDF file not created")
-            
-            print("Conversion complete!")
-            
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("LibreOffice conversion timed out")
-        except Exception as e:
-            self._cleanup_temp()
-            raise RuntimeError(f"Failed to convert PPTX to PDF: {str(e)}")
-    
-    def render_slide(self, slide_num, width, height):
-        """Render a slide using the converted PDF"""
-        page = self.pdf_doc[slide_num]
-        
-        # Calculate zoom to fit screen
-        page_rect = page.rect
-        page_width = page_rect.width
-        page_height = page_rect.height
-        
-        # Calculate scale to fit screen while maintaining aspect ratio
-        scale_x = width / page_width
-        scale_y = height / page_height
-        scale = min(scale_x, scale_y)
-        
-        # Render page to pixmap
-        mat = fitz.Matrix(scale, scale)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        
-        # Convert to pygame surface
-        img_data = pix.samples
-        img = pygame.image.frombuffer(img_data, (pix.width, pix.height), "RGB")
-        
-        return img
-    
-    def _cleanup_temp(self):
-        """Clean up temporary directory"""
-        if self.temp_dir and os.path.exists(self.temp_dir):
-            shutil.rmtree(self.temp_dir)
-    
-    def cleanup(self):
-        if self.pdf_doc:
-            self.pdf_doc.close()
-        self._cleanup_temp()
+try:
+    from pptx import Presentation
+    from pptx.util import Inches
+    HAS_PPTX = True
+except ImportError:
+    HAS_PPTX = False
 
-class Presenter:
-    def __init__(self, file_path):
-        self.file_path = file_path
-        self.current_page = 0
-        self.zoom = 1.0
-        self.blank_mode = None  # None, 'black', or 'white'
-        
-        # Determine file type and create appropriate renderer
-        file_ext = os.path.splitext(file_path)[1].lower()
-        if file_ext == '.pdf':
-            self.renderer = PDFRenderer(file_path)
-        elif file_ext in ['.pptx', '.ppt']:
-            self.renderer = PPTXRenderer(file_path)
-        else:
-            raise ValueError(f"Unsupported file type: {file_ext}")
-        
-        self.total_pages = self.renderer.total_pages
-        
-        # Initialize Pygame
-        pygame.init()
-        
-        # Get display info
-        display_info = pygame.display.Info()
-        self.screen_width = display_info.current_w
-        self.screen_height = display_info.current_h
-        
-        # Create fullscreen window
-        self.screen = pygame.display.set_mode(
-            (self.screen_width, self.screen_height),
-            pygame.FULLSCREEN | pygame.DOUBLEBUF
-        )
-        pygame.display.set_caption(f"Presenter - {os.path.basename(file_path)}")
-        
-        # Hide mouse cursor in fullscreen
-        pygame.mouse.set_visible(False)
-        
-        # Cache for rendered pages
-        self.page_cache = {}
-        
-        # Font for page numbers and input
-        self.font = pygame.font.Font(None, 36)
-        self.small_font = pygame.font.Font(None, 24)
-        
-        # Go to page mode
-        self.goto_mode = False
-        self.goto_input = ""
-        
-    def render_page(self, page_num):
-        """Render a page to a pygame surface"""
-        if page_num in self.page_cache:
-            return self.page_cache[page_num]
-        
-        img = self.renderer.render_slide(page_num, self.screen_width, self.screen_height)
-        
-        # Cache the rendered page
-        self.page_cache[page_num] = img
-        
-        return img
-    
-    def draw_page(self):
-        """Draw the current page centered on screen"""
-        self.screen.fill((0, 0, 0))
-        
-        if self.blank_mode == 'black':
-            self.screen.fill((0, 0, 0))
-        elif self.blank_mode == 'white':
-            self.screen.fill((255, 255, 255))
-        else:
-            # Render and display the page
-            page_surface = self.render_page(self.current_page)
-            
-            # Center the page on screen
-            x = (self.screen_width - page_surface.get_width()) // 2
-            y = (self.screen_height - page_surface.get_height()) // 2
-            
-            self.screen.blit(page_surface, (x, y))
-            
-            # Draw page number in bottom right
-            page_text = f"{self.current_page + 1} / {self.total_pages}"
-            text_surface = self.small_font.render(page_text, True, (200, 200, 200))
-            text_rect = text_surface.get_rect()
-            text_rect.bottomright = (self.screen_width - 20, self.screen_height - 20)
-            
-            # Semi-transparent background for page number
-            bg_rect = text_rect.inflate(10, 5)
-            s = pygame.Surface((bg_rect.width, bg_rect.height))
-            s.set_alpha(128)
-            s.fill((0, 0, 0))
-            self.screen.blit(s, bg_rect)
-            self.screen.blit(text_surface, text_rect)
-        
-        # Draw goto input if active
-        if self.goto_mode:
-            prompt = f"Go to page: {self.goto_input}_"
-            text_surface = self.font.render(prompt, True, (255, 255, 255))
-            text_rect = text_surface.get_rect(center=(self.screen_width // 2, self.screen_height // 2))
-            
-            # Background box
-            bg_rect = text_rect.inflate(40, 20)
-            pygame.draw.rect(self.screen, (50, 50, 50), bg_rect)
-            pygame.draw.rect(self.screen, (200, 200, 200), bg_rect, 2)
-            self.screen.blit(text_surface, text_rect)
-        
-        pygame.display.flip()
-    
-    def next_page(self):
-        """Go to next page"""
-        if self.current_page < self.total_pages - 1:
-            self.current_page += 1
-            self.blank_mode = None
-    
-    def prev_page(self):
-        """Go to previous page"""
-        if self.current_page > 0:
-            self.current_page -= 1
-            self.blank_mode = None
-    
-    def first_page(self):
-        """Go to first page"""
-        self.current_page = 0
-        self.blank_mode = None
-    
-    def last_page(self):
-        """Go to last page"""
-        self.current_page = self.total_pages - 1
-        self.blank_mode = None
-    
-    def goto_page(self, page_num):
-        """Go to specific page (1-indexed)"""
-        page_num = max(1, min(page_num, self.total_pages))
-        self.current_page = page_num - 1
-        self.blank_mode = None
-    
-    def handle_goto_input(self, event):
-        """Handle keyboard input for goto mode"""
-        if event.key == K_RETURN:
-            if self.goto_input:
-                try:
-                    page = int(self.goto_input)
-                    self.goto_page(page)
-                except ValueError:
-                    pass
-            self.goto_mode = False
-            self.goto_input = ""
-        elif event.key == K_ESCAPE:
-            self.goto_mode = False
-            self.goto_input = ""
-        elif event.key == K_BACKSPACE:
-            self.goto_input = self.goto_input[:-1]
-        elif event.unicode.isdigit():
-            self.goto_input += event.unicode
-    
+# ── Constants ──────────────────────────────────────────────────────────────────
+APP_NAME    = "PresViewer"
+STATE_FILE  = Path.home() / ".presviewer_state.json"
+CACHE_SIZE  = 5          # slides kept in memory on each side of current
+ZOOM_STEP   = 0.15
+ZOOM_MIN    = 0.3
+ZOOM_MAX    = 4.0
+ANIM_MS     = 120        # slide-transition fade duration (ms)
+INDICATOR_TIMEOUT = 2500 # ms before indicator fades out
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Slide Cache — LRU-style ring buffer
+# ══════════════════════════════════════════════════════════════════════════════
+class SlideCache:
+    """Bounded LRU cache: slide_index → QPixmap at base resolution."""
+
+    def __init__(self, capacity: int = CACHE_SIZE * 2 + 1):
+        self._cap   = capacity
+        self._store: dict[int, QPixmap] = {}
+        self._order: list[int] = []
+
+    def get(self, idx: int) -> Optional[QPixmap]:
+        return self._store.get(idx)
+
+    def put(self, idx: int, px: QPixmap):
+        if idx in self._store:
+            self._order.remove(idx)
+        elif len(self._order) >= self._cap:
+            evict = self._order.pop(0)
+            del self._store[evict]
+        self._store[idx] = px
+        self._order.append(idx)
+
+    def invalidate(self):
+        self._store.clear()
+        self._order.clear()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Background prefetch worker
+# ══════════════════════════════════════════════════════════════════════════════
+class PrefetchWorker(QThread):
+    slide_ready = pyqtSignal(int, QPixmap)
+
+    def __init__(self, renderer, indices: list[int]):
+        super().__init__()
+        self._renderer = renderer
+        self._indices  = indices
+
     def run(self):
-        """Main presentation loop"""
-        clock = pygame.time.Clock()
-        running = True
-        
-        while running:
-            for event in pygame.event.get():
-                if event.type == QUIT:
-                    running = False
-                
-                elif event.type == KEYDOWN:
-                    if self.goto_mode:
-                        self.handle_goto_input(event)
-                    else:
-                        # Navigation
-                        if event.key in (K_RIGHT, K_SPACE, K_PAGEDOWN, K_DOWN):
-                            self.next_page()
-                        elif event.key in (K_LEFT, K_BACKSPACE, K_PAGEUP, K_UP):
-                            self.prev_page()
-                        elif event.key == K_HOME:
-                            self.first_page()
-                        elif event.key == K_END:
-                            self.last_page()
-                        
-                        # Goto page
-                        elif event.key == K_g:
-                            self.goto_mode = True
-                            self.goto_input = ""
-                        
-                        # Blank screens
-                        elif event.key == K_b:
-                            self.blank_mode = 'black' if self.blank_mode != 'black' else None
-                        elif event.key == K_w:
-                            self.blank_mode = 'white' if self.blank_mode != 'white' else None
-                        
-                        # Quit
-                        elif event.key in (K_q, K_ESCAPE):
-                            running = False
-            
-            self.draw_page()
-            clock.tick(60)
-        
-        self.cleanup()
-    
-    def cleanup(self):
-        """Clean up resources"""
-        self.renderer.cleanup()
-        pygame.quit()
+        for i in self._indices:
+            px = self._renderer.render_slide(i)
+            if px:
+                self.slide_ready.emit(i, px)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# PDF Renderer (PyMuPDF)
+# ══════════════════════════════════════════════════════════════════════════════
+class PDFRenderer:
+    DPI = 144  # base render resolution
+
+    def __init__(self, path: str):
+        if not HAS_PYMUPDF:
+            raise RuntimeError("PyMuPDF (fitz) is not installed.")
+        self._doc   = fitz.open(path)
+        self.count  = len(self._doc)
+        self._lock  = threading.Lock()
+
+    def render_slide(self, idx: int) -> Optional[QPixmap]:
+        if idx < 0 or idx >= self.count:
+            return None
+        mat = fitz.Matrix(self.DPI / 72, self.DPI / 72)
+        with self._lock:
+            page = self._doc[idx]
+            pix  = page.get_pixmap(matrix=mat, alpha=False)
+        img = QImage(pix.samples, pix.width, pix.height,
+                     pix.stride, QImage.Format.Format_RGB888)
+        return QPixmap.fromImage(img)
+
+    def close(self):
+        self._doc.close()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PPTX Renderer (python-pptx → LibreOffice → PDF → fitz, or direct image export)
+# ══════════════════════════════════════════════════════════════════════════════
+class PPTXRenderer:
+    """
+    Strategy:
+      1. Try LibreOffice headless to convert PPTX → PDF, then use PDFRenderer.
+      2. Fall back to a slide-by-slide PIL/Pillow rasterisation via python-pptx
+         shapes (limited fidelity, but zero extra deps beyond Pillow).
+    """
+
+    def __init__(self, path: str):
+        if not HAS_PPTX:
+            raise RuntimeError("python-pptx is not installed.")
+        self._path = path
+        self._pdf_renderer: Optional[PDFRenderer] = None
+        self._prs: Optional[Presentation] = None
+        self._tmp_pdf: Optional[Path] = None
+
+        # ── Try LibreOffice conversion ─────────────────────────────────────
+        converted = self._try_libreoffice(path)
+        if converted:
+            self._pdf_renderer = PDFRenderer(str(converted))
+            self._tmp_pdf = converted
+            self.count = self._pdf_renderer.count
+        else:
+            # Fall back: load pptx and render via Pillow
+            self._prs = Presentation(path)
+            self.count = len(self._prs.slides)
+            self._slide_images: dict[int, QPixmap] = {}
+
+    def _try_libreoffice(self, path: str) -> Optional[Path]:
+        import subprocess, tempfile
+        tmp_dir = Path(tempfile.mkdtemp(prefix="presviewer_"))
+        try:
+            result = subprocess.run(
+                ["libreoffice", "--headless", "--convert-to", "pdf",
+                 "--outdir", str(tmp_dir), path],
+                capture_output=True, timeout=60
+            )
+            pdf_files = list(tmp_dir.glob("*.pdf"))
+            if result.returncode == 0 and pdf_files:
+                return pdf_files[0]
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def render_slide(self, idx: int) -> Optional[QPixmap]:
+        if self._pdf_renderer:
+            return self._pdf_renderer.render_slide(idx)
+        # Fallback: Pillow-based rendering
+        return self._render_pillow(idx)
+
+    def _render_pillow(self, idx: int) -> Optional[QPixmap]:
+        """Very basic fallback — renders slide background + text shapes."""
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+        except ImportError:
+            return self._placeholder(idx)
+
+        if idx in self._slide_images:
+            return self._slide_images[idx]
+
+        slide = self._prs.slides[idx]
+        sw    = int(self._prs.slide_width  / 9144)  # EMU → px at 96dpi
+        sh    = int(self._prs.slide_height / 9144)
+        sw, sh = max(sw, 960), max(sh, 540)
+
+        img  = Image.new("RGB", (sw, sh), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                try:
+                    x = int(shape.left   / 9144)
+                    y = int(shape.top    / 9144)
+                    for para in shape.text_frame.paragraphs:
+                        text = para.text
+                        if text.strip():
+                            draw.text((x, y), text, fill=(30, 30, 30))
+                            y += 24
+                except Exception:
+                    pass
+
+        data   = img.tobytes("raw", "RGB")
+        qimg   = QImage(data, img.width, img.height, QImage.Format.Format_RGB888)
+        px     = QPixmap.fromImage(qimg)
+        self._slide_images[idx] = px
+        return px
+
+    def _placeholder(self, idx: int) -> QPixmap:
+        px = QPixmap(960, 540)
+        px.fill(QColor(30, 30, 30))
+        painter = QPainter(px)
+        painter.setPen(QColor(200, 200, 200))
+        painter.setFont(QFont("monospace", 18))
+        painter.drawText(px.rect(), Qt.AlignmentFlag.AlignCenter,
+                         f"Slide {idx + 1}\n(Install Pillow or LibreOffice\nfor full rendering)")
+        painter.end()
+        return px
+
+    def close(self):
+        if self._pdf_renderer:
+            self._pdf_renderer.close()
+        if self._tmp_pdf and self._tmp_pdf.exists():
+            import shutil
+            shutil.rmtree(self._tmp_pdf.parent, ignore_errors=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Slide Display Widget
+# ══════════════════════════════════════════════════════════════════════════════
+class SlideWidget(QWidget):
+    """Renders a single slide pixmap, centred and scaled, with optional zoom."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pixmap:   Optional[QPixmap] = None
+        self._zoom:     float = 1.0
+        self._offset:   QPoint = QPoint(0, 0)
+        self._drag_start: Optional[QPoint] = None
+        self._alpha:    float = 1.0   # for fade animation
+
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    # ── public API ─────────────────────────────────────────────────────────
+    def set_pixmap(self, px: Optional[QPixmap], reset_zoom: bool = False):
+        self._pixmap = px
+        if reset_zoom:
+            self._zoom   = 1.0
+            self._offset = QPoint(0, 0)
+        self.update()
+
+    @property
+    def zoom(self) -> float:
+        return self._zoom
+
+    def set_zoom(self, z: float):
+        self._zoom = max(ZOOM_MIN, min(ZOOM_MAX, z))
+        self._clamp_offset()
+        self.update()
+
+    def set_alpha(self, a: float):
+        self._alpha = a
+        self.update()
+
+    # ── painting ───────────────────────────────────────────────────────────
+    def paintEvent(self, _):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        # Background
+        painter.fillRect(self.rect(), QColor(10, 10, 10))
+
+        if not self._pixmap:
+            return
+
+        # Scale pixmap to fit widget, apply zoom
+        w, h = self.width(), self.height()
+        px_w, px_h = self._pixmap.width(), self._pixmap.height()
+        fit_scale = min(w / px_w, h / px_h)
+        final_scale = fit_scale * self._zoom
+
+        disp_w = int(px_w * final_scale)
+        disp_h = int(px_h * final_scale)
+
+        # Centre + apply pan offset
+        base_x = (w - disp_w) // 2
+        base_y = (h - disp_h) // 2
+        x = base_x + self._offset.x()
+        y = base_y + self._offset.y()
+
+        # Opacity for fade transition
+        painter.setOpacity(self._alpha)
+        painter.drawPixmap(QRect(x, y, disp_w, disp_h), self._pixmap)
+
+    # ── drag-to-pan (when zoomed) ──────────────────────────────────────────
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._drag_start = e.position().toPoint()
+
+    def mouseMoveEvent(self, e):
+        if self._drag_start and self._zoom > 1.01:
+            delta = e.position().toPoint() - self._drag_start
+            self._drag_start = e.position().toPoint()
+            self._offset += delta
+            self._clamp_offset()
+            self.update()
+
+    def mouseReleaseEvent(self, _):
+        self._drag_start = None
+
+    def wheelEvent(self, e):
+        delta = e.angleDelta().y()
+        if delta > 0:
+            self.set_zoom(self._zoom + ZOOM_STEP)
+        else:
+            self.set_zoom(self._zoom - ZOOM_STEP)
+
+    def _clamp_offset(self):
+        if not self._pixmap:
+            return
+        w, h   = self.width(), self.height()
+        px_w   = self._pixmap.width()
+        px_h   = self._pixmap.height()
+        fit    = min(w / px_w, h / px_h)
+        dw     = int(px_w * fit * self._zoom)
+        dh     = int(px_h * fit * self._zoom)
+        max_ox = max(0, (dw - w) // 2)
+        max_oy = max(0, (dh - h) // 2)
+        ox = max(-max_ox, min(max_ox, self._offset.x()))
+        oy = max(-max_oy, min(max_oy, self._offset.y()))
+        self._offset = QPoint(ox, oy)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HUD Overlay — slide indicator + zoom badge
+# ══════════════════════════════════════════════════════════════════════════════
+class HUDWidget(QWidget):
+    """Transparent overlay drawn on top of the slide widget."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        self._current   = 1
+        self._total     = 1
+        self._zoom      = 1.0
+        self._show_zoom = False
+        self._alpha     = 1.0
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._fade_out)
+
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setInterval(16)
+        self._fade_timer.timeout.connect(self._tick_fade)
+
+    def update_slide(self, current: int, total: int):
+        self._current = current
+        self._total   = total
+        self._alpha   = 1.0
+        self._fade_timer.stop()
+        self.update()
+        self._hide_timer.start(INDICATOR_TIMEOUT)
+
+    def update_zoom(self, zoom: float):
+        self._zoom      = zoom
+        self._show_zoom = True
+        self._alpha     = 1.0
+        self._fade_timer.stop()
+        self.update()
+        self._hide_timer.start(INDICATOR_TIMEOUT)
+
+    def _fade_out(self):
+        self._fade_timer.start()
+
+    def _tick_fade(self):
+        self._alpha = max(0.0, self._alpha - 0.05)
+        self.update()
+        if self._alpha <= 0:
+            self._fade_timer.stop()
+            self._show_zoom = False
+
+    def paintEvent(self, _):
+        if self._alpha <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # ── Slide indicator (bottom-right) ────────────────────────────────
+        text = f"{self._current} / {self._total}"
+        font = QFont("monospace", 14, QFont.Weight.Bold)
+        p.setFont(font)
+        fm   = p.fontMetrics()
+        tw   = fm.horizontalAdvance(text)
+        th   = fm.height()
+        pad  = 10
+        rx   = self.width()  - tw - pad * 3 - 2
+        ry   = self.height() - th - pad * 2 - 2
+
+        p.setOpacity(self._alpha * 0.75)
+        p.setBrush(QColor(0, 0, 0, 160))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(rx - pad, ry - pad // 2, tw + pad * 2, th + pad, 6, 6)
+
+        p.setOpacity(self._alpha)
+        p.setPen(QColor(240, 240, 240))
+        p.drawText(rx, ry + fm.ascent(), text)
+
+        # ── Zoom badge (bottom-left) ──────────────────────────────────────
+        if self._show_zoom and abs(self._zoom - 1.0) > 0.01:
+            zt   = f"zoom  {self._zoom:.1f}×"
+            ztw  = fm.horizontalAdvance(zt)
+            zx   = pad
+            zy   = self.height() - th - pad * 2 - 2
+
+            p.setOpacity(self._alpha * 0.75)
+            p.setBrush(QColor(0, 0, 0, 160))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(zx, zy - pad // 2, ztw + pad * 2, th + pad, 6, 6)
+
+            p.setOpacity(self._alpha)
+            p.setPen(QColor(180, 230, 180))
+            p.drawText(zx + pad, zy + fm.ascent(), zt)
+
+        p.end()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Help Overlay
+# ══════════════════════════════════════════════════════════════════════════════
+class HelpOverlay(QWidget):
+    SHORTCUTS = [
+        ("→  /  Space",  "Next slide"),
+        ("←",            "Previous slide"),
+        ("g g",          "First slide"),
+        ("G",            "Last slide"),
+        ("+  /  =",      "Zoom in"),
+        ("-",            "Zoom out"),
+        ("0",            "Reset zoom"),
+        ("F",            "Toggle fullscreen"),
+        ("?",            "Toggle this help"),
+        ("O",            "Open file"),
+        ("Q  /  Esc",    "Quit"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.hide()
+
+    def toggle(self):
+        self.setVisible(not self.isVisible())
+        self.raise_()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # Dim background
+        p.fillRect(self.rect(), QColor(0, 0, 0, 200))
+
+        font_title = QFont("monospace", 20, QFont.Weight.Bold)
+        font_body  = QFont("monospace", 14)
+
+        # Card
+        card_w, card_h = 460, 420
+        cx = (self.width()  - card_w) // 2
+        cy = (self.height() - card_h) // 2
+        p.setBrush(QColor(18, 18, 22))
+        p.setPen(QColor(60, 60, 80))
+        p.drawRoundedRect(cx, cy, card_w, card_h, 14, 14)
+
+        # Title
+        p.setFont(font_title)
+        p.setPen(QColor(200, 200, 255))
+        p.drawText(QRect(cx, cy + 20, card_w, 40),
+                   Qt.AlignmentFlag.AlignHCenter, "Keyboard Shortcuts")
+
+        # Separator
+        p.setPen(QColor(50, 50, 70))
+        p.drawLine(cx + 30, cy + 68, cx + card_w - 30, cy + 68)
+
+        # Rows
+        p.setFont(font_body)
+        row_h  = 28
+        y_off  = cy + 82
+        for key, desc in self.SHORTCUTS:
+            p.setPen(QColor(130, 200, 255))
+            p.drawText(QRect(cx + 30, y_off, 160, row_h),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, key)
+            p.setPen(QColor(190, 190, 190))
+            p.drawText(QRect(cx + 200, y_off, 240, row_h),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, desc)
+            y_off += row_h
+
+        # Footer
+        p.setPen(QColor(90, 90, 110))
+        p.drawText(QRect(cx, cy + card_h - 30, card_w, 24),
+                   Qt.AlignmentFlag.AlignHCenter, "press  ?  to close")
+        p.end()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Main Window
+# ══════════════════════════════════════════════════════════════════════════════
+class MainWindow(QMainWindow):
+
+    def __init__(self, filepath: Optional[str] = None):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.setStyleSheet("background: #0a0a0a;")
+
+        # State
+        self._renderer:  Optional[PDFRenderer | PPTXRenderer] = None
+        self._cache      = SlideCache()
+        self._current    = 0
+        self._total      = 0
+        self._zoom       = 1.0
+        self._g_pressed  = False      # for 'gg' sequence
+        self._g_timer    = QTimer()
+        self._g_timer.setSingleShot(True)
+        self._g_timer.setInterval(500)
+        self._g_timer.timeout.connect(lambda: setattr(self, '_g_pressed', False))
+        self._filepath: Optional[str] = None
+
+        # Fade animation
+        self._fade_alpha  = 1.0
+        self._fade_dir    = 1          # 1 = fade in, -1 = fade out
+        self._next_idx    = 0
+        self._fade_timer  = QTimer()
+        self._fade_timer.setInterval(16)
+        self._fade_timer.timeout.connect(self._tick_fade)
+
+        # ── Widgets ────────────────────────────────────────────────────────
+        self._slide_w  = SlideWidget(self)
+        self._hud      = HUDWidget(self)
+        self._help     = HelpOverlay(self)
+
+        self.setCentralWidget(self._slide_w)
+
+        # ── Fullscreen ─────────────────────────────────────────────────────
+        self.showFullScreen()
+
+        # ── Open file ─────────────────────────────────────────────────────
+        if filepath:
+            self._open_file(filepath)
+        else:
+            self._prompt_open()
+
+    # ── resize — keep overlay widgets in sync ─────────────────────────────
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._hud.setGeometry(self.centralWidget().geometry())
+        self._help.setGeometry(self.centralWidget().geometry())
+
+    # ── File handling ──────────────────────────────────────────────────────
+    def _prompt_open(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Presentation", str(Path.home()),
+            "Presentations (*.pdf *.pptx *.ppt);;All Files (*)"
+        )
+        if path:
+            self._open_file(path)
+        else:
+            # Show empty state
+            self._slide_w.set_pixmap(self._make_splash())
+
+    def _open_file(self, path: str):
+        ext = Path(path).suffix.lower()
+        try:
+            if ext == ".pdf":
+                renderer = PDFRenderer(path)
+            elif ext in (".pptx", ".ppt"):
+                renderer = PPTXRenderer(path)
+            else:
+                QMessageBox.critical(self, "Unsupported format",
+                                     f"Cannot open '{ext}' files.")
+                return
+
+            # Close previous
+            if self._renderer:
+                self._renderer.close()
+            self._cache.invalidate()
+
+            self._renderer = renderer
+            self._total    = renderer.count
+            self._filepath = path
+
+            # Restore last slide
+            start = self._load_state(path)
+            self._goto(start, animate=False)
+            self.setWindowTitle(f"{Path(path).name}  —  {APP_NAME}")
+
+        except Exception as exc:
+            QMessageBox.critical(self, "Error opening file", str(exc))
+
+    # ── Navigation ─────────────────────────────────────────────────────────
+    def _goto(self, idx: int, animate: bool = True):
+        if not self._renderer:
+            return
+        idx = max(0, min(self._total - 1, idx))
+        if idx == self._current and self._slide_w._pixmap is not None:
+            return
+
+        px = self._get_slide(idx)
+        if animate:
+            self._animate_to(idx, px)
+        else:
+            self._current = idx
+            self._slide_w.set_pixmap(px, reset_zoom=True)
+            self._hud.update_slide(idx + 1, self._total)
+            self._save_state()
+
+        # Prefetch neighbours
+        self._prefetch(idx)
+
+    def _animate_to(self, idx: int, px: Optional[QPixmap]):
+        """Quick fade-out → swap → fade-in."""
+        self._next_idx   = idx
+        self._next_px    = px
+        self._fade_dir   = -1
+        self._fade_alpha = 1.0
+        self._fade_timer.start()
+
+    def _tick_fade(self):
+        step = 1.0 / (ANIM_MS / 16)
+        self._fade_alpha += self._fade_dir * step
+
+        if self._fade_dir == -1 and self._fade_alpha <= 0:
+            # Mid-transition: swap slide
+            self._fade_alpha = 0.0
+            self._current    = self._next_idx
+            self._slide_w.set_pixmap(self._next_px, reset_zoom=True)
+            self._hud.update_slide(self._current + 1, self._total)
+            self._save_state()
+            self._fade_dir = 1
+
+        elif self._fade_dir == 1 and self._fade_alpha >= 1.0:
+            self._fade_alpha = 1.0
+            self._fade_timer.stop()
+
+        self._slide_w.set_alpha(self._fade_alpha)
+
+    def _get_slide(self, idx: int) -> Optional[QPixmap]:
+        """Return from cache or render synchronously."""
+        px = self._cache.get(idx)
+        if px is None and self._renderer:
+            px = self._renderer.render_slide(idx)
+            if px:
+                self._cache.put(idx, px)
+        return px
+
+    def _prefetch(self, idx: int):
+        neighbours = []
+        for d in range(1, CACHE_SIZE + 1):
+            for candidate in (idx + d, idx - d):
+                if 0 <= candidate < self._total and self._cache.get(candidate) is None:
+                    neighbours.append(candidate)
+        if neighbours and self._renderer:
+            worker = PrefetchWorker(self._renderer, neighbours)
+            worker.slide_ready.connect(lambda i, p: self._cache.put(i, p))
+            worker.start()
+
+    # ── Zoom ───────────────────────────────────────────────────────────────
+    def _set_zoom(self, z: float):
+        self._zoom = max(ZOOM_MIN, min(ZOOM_MAX, z))
+        self._slide_w.set_zoom(self._zoom)
+        self._hud.update_zoom(self._zoom)
+
+    # ── Keyboard ───────────────────────────────────────────────────────────
+    def keyPressEvent(self, event: QKeyEvent):
+        key  = event.key()
+        mods = event.modifiers()
+
+        # ── Navigation ─────────────────────────────────────────────────────
+        if key in (Qt.Key.Key_Right, Qt.Key.Key_Space):
+            self._goto(self._current + 1)
+
+        elif key == Qt.Key.Key_Left:
+            self._goto(self._current - 1)
+
+        elif key == Qt.Key.Key_G and mods & Qt.KeyboardModifier.ShiftModifier:
+            self._goto(self._total - 1)   # G → last
+
+        elif key == Qt.Key.Key_G:
+            if self._g_pressed:           # gg → first
+                self._goto(0)
+                self._g_pressed = False
+                self._g_timer.stop()
+            else:
+                self._g_pressed = True
+                self._g_timer.start()
+            return  # don't fall through
+
+        # ── Zoom ────────────────────────────────────────────────────────────
+        elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self._set_zoom(self._zoom + ZOOM_STEP)
+
+        elif key == Qt.Key.Key_Minus:
+            self._set_zoom(self._zoom - ZOOM_STEP)
+
+        elif key == Qt.Key.Key_0:
+            self._set_zoom(1.0)
+            self._slide_w._offset = QPoint(0, 0)
+            self._slide_w.update()
+
+        # ── UI ──────────────────────────────────────────────────────────────
+        elif key == Qt.Key.Key_F:
+            if self.isFullScreen():
+                self.showNormal()
+            else:
+                self.showFullScreen()
+
+        elif key == Qt.Key.Key_Question:
+            self._help.toggle()
+            self._help.setGeometry(self.centralWidget().geometry())
+
+        elif key == Qt.Key.Key_O:
+            self._prompt_open()
+
+        elif key in (Qt.Key.Key_Q, Qt.Key.Key_Escape):
+            if self._help.isVisible():
+                self._help.hide()
+            elif self.isFullScreen():
+                self.showNormal()
+            else:
+                self.close()
+
+        # Reset 'g' state on any other key
+        self._g_pressed = False
+        self._g_timer.stop()
+
+    # ── State persistence ──────────────────────────────────────────────────
+    def _save_state(self):
+        if not self._filepath:
+            return
+        try:
+            data = self._load_all_states()
+            data[self._filepath] = self._current
+            STATE_FILE.write_text(json.dumps(data))
+        except Exception:
+            pass
+
+    def _load_state(self, path: str) -> int:
+        data = self._load_all_states()
+        return data.get(path, 0)
+
+    def _load_all_states(self) -> dict:
+        try:
+            if STATE_FILE.exists():
+                return json.loads(STATE_FILE.read_text())
+        except Exception:
+            pass
+        return {}
+
+    # ── Splash screen ──────────────────────────────────────────────────────
+    def _make_splash(self) -> QPixmap:
+        w, h = 1280, 720
+        px = QPixmap(w, h)
+        px.fill(QColor(10, 10, 10))
+        p = QPainter(px)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        p.setFont(QFont("monospace", 36, QFont.Weight.Bold))
+        p.setPen(QColor(80, 100, 200))
+        p.drawText(QRect(0, h // 2 - 60, w, 60),
+                   Qt.AlignmentFlag.AlignHCenter, APP_NAME)
+
+        p.setFont(QFont("monospace", 16))
+        p.setPen(QColor(120, 120, 140))
+        p.drawText(QRect(0, h // 2 + 10, w, 40),
+                   Qt.AlignmentFlag.AlignHCenter,
+                   "Press  O  to open a file   ·   ?  for help")
+        p.end()
+        return px
+
+    def closeEvent(self, _):
+        if self._renderer:
+            self._renderer.close()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Entry point
+# ══════════════════════════════════════════════════════════════════════════════
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python3 presenter.py <pdf_file_or_pptx_file>")
-        print("\nSupported formats: PDF, PPTX, PPT")
-        print("\nRequirements:")
-        print("  - PyMuPDF: pip install PyMuPDF")
-        print("  - pygame: pip install pygame")
-        print("  - LibreOffice (for PPTX support):")
-        print("      Ubuntu/Debian: sudo apt-get install libreoffice")
-        print("      Fedora: sudo dnf install libreoffice")
-        print("      Arch: sudo pacman -S libreoffice-fresh")
-        print("\nControls:")
-        print("  Right Arrow / Space / Page Down : Next slide")
-        print("  Left Arrow / Backspace / Page Up : Previous slide")
-        print("  Home : First slide")
-        print("  End : Last slide")
-        print("  G : Go to specific slide (enter number)")
-        print("  B : Black screen (blank)")
-        print("  W : White screen (blank)")
-        print("  Q / Escape : Quit")
-        sys.exit(1)
-    
-    file_path = sys.argv[1]
-    
-    if not os.path.exists(file_path):
-        print(f"Error: File not found: {file_path}")
-        sys.exit(1)
-    
-    file_ext = os.path.splitext(file_path)[1].lower()
-    if file_ext not in ['.pdf', '.pptx', '.ppt']:
-        print(f"Error: Unsupported file type: {file_ext}")
-        print("Supported formats: .pdf, .pptx, .ppt")
-        sys.exit(1)
-    
-    try:
-        presenter = Presenter(file_path)
-        presenter.run()
-    except Exception as e:
-        print(f"Error: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+    # Wayland hint — prefer native window controls
+    if "WAYLAND_DISPLAY" in os.environ:
+        os.environ.setdefault("QT_QPA_PLATFORM", "wayland")
+
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+
+    filepath = sys.argv[1] if len(sys.argv) > 1 else None
+    win = MainWindow(filepath)
+    win.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
